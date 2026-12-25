@@ -2,6 +2,7 @@
 using UnityEngine;
 using UnityEngine.UIElements;
 using UnityEditor;
+using UnityEditor.UIElements;
 using Foldout = Hierarchy2.Foldout;
 
 namespace Hierarchy2
@@ -80,7 +81,7 @@ namespace Hierarchy2
                 folout.name = folout.Title;
                 folouts.Add(folout);
 
-                folout.imageElement.image = EditorGUIUtility.ObjectContent(component, component.GetType()).image;
+                folout.imageElement.image = HierarchyEditor.IconOf(component);
                 folout.headerElement.RegisterCallback<MouseUpEvent>((evt) =>
                 {
                     if (evt.button == 1)
@@ -138,7 +139,11 @@ namespace Hierarchy2
 
                 VisualElement inspector = editor.CreateInspectorGUI();
 
-                if (inspector == null)
+                if (inspector != null)
+                {
+                    inspector.Bind(editor.serializedObject);
+                }
+                else
                 {
                     inspector = new IMGUIContainer(() =>
                     {

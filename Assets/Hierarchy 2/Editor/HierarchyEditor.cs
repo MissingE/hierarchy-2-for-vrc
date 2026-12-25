@@ -8,7 +8,6 @@ using System.Net.Http;
 using System.Reflection;
 using System.Text;
 using Newtonsoft.Json.Linq;
-using NUnit.Framework;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEditor.Experimental.SceneManagement;
@@ -27,8 +26,8 @@ namespace Hierarchy2
     [InitializeOnLoad]
     public sealed class HierarchyEditor
     {
-        internal const string VERSION = "v0.6.2";
-        private const string DOWNLOAD_URL = "https://github.com/hotkonti/hierarchy-2-for-vrc/releases";
+        internal const string VERSION = "v0.7.0";
+        private const string DOWNLOAD_URL = "https://github.com/MissingE/hierarchy-2-for-vrc/releases";
         private string newVersion = "";
         
         internal const int GLOBAL_SPACE_OFFSET_LEFT = 16 * 2;
@@ -49,32 +48,18 @@ namespace Hierarchy2
         private struct ComponentIconCache
         {
             public UnityEngine.Object component;
-            public Type componentType;
-            public Rect rect;
-            public bool objectActiveInHierarchy;
-            public ComponentIconType iconType;
-            
-            
-            public ComponentIconCache(UnityEngine.Object component, Type componentType, Rect rect,
-                bool objectActiveInHierarchy,
-                ComponentIconType iconType = ComponentIconType.NONE)
-            {
-                this.component = component;
-                this.componentType = componentType;
-                this.rect = rect;
-                this.objectActiveInHierarchy = objectActiveInHierarchy;
-                this.iconType = iconType;
-            }
+            public string icon; // null: the icon of the component itself
+            public bool active; // false: drawn half transparent
+            public bool linked; // the component sits on another object
+            public bool spaced;
+
+            public bool IsDestroyed => !(component is null) && component == null;
         }
 
-        private struct ComponentCache
-        {
-            public bool separator;
-            public float widthUsedCached;
-            public List<ComponentIconCache> comonentIconCache;
-        }
-        
-        Dictionary<int, ComponentCache> ComponentIconCaches = new Dictionary<int, ComponentCache>();
+        Dictionary<int, List<ComponentIconCache>> ComponentIconCaches = new Dictionary<int, List<ComponentIconCache>>();
+
+        readonly HierarchyLinks links = new HierarchyLinks();
+        readonly List<HierarchyLinks.Link> linkBuffer = new List<HierarchyLinks.Link>();
 
         Dictionary<int, UnityEngine.Object> selectedComponents = new Dictionary<int, UnityEngine.Object>();
         Dictionary<string, string> dicComponents = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -111,9 +96,6 @@ namespace Hierarchy2
         RowItem previousElement = null;
         WidthUse widthUse = WidthUse.zero;
 
-        Type vrcPhysBoneType = Type.GetType("VRC.SDK3.Dynamics.PhysBone.Components.VRCPhysBone, VRC.SDK3.Dynamics.PhysBone");
-        private Component[] physBones;
-        
         static HierarchyEditor()
         {
             if (instance == null)
@@ -232,79 +214,81 @@ namespace Hierarchy2
             OnWindowsReorderedCallback?.Invoke();
         }
 
+        double nextAwake;
+
         void EditorAwake()
         {
-            settings = HierarchySettings.GetAssets();
-            if (settings is null) return;
-            OnSettingsChanged(nameof(settings.components));
-            settings.onSettingsChanged += OnSettingsChanged;
+            if (EditorApplication.timeSinceStartup < nextAwake)
+            {
+                return;
+            }
 
-            resources = HierarchyResources.GetAssets();
-            if (resources is null) return;
-            resources.GenerateKeyForAssets();
+            // Missing while Unity is still importing the package, so look again a second later.
+            nextAwake = EditorApplication.timeSinceStartup + 1; resources = HierarchyResources.GetAssets();
+            if (resources == null)
+            {
+                return;
+            }
+
+            resources.GenerateKeyForAssets(); settings = HierarchySettings.GetAssets();
+            OnSettingsChanged(nameof(settings.components)); settings.onSettingsChanged += OnSettingsChanged;
 
             EditorApplication.hierarchyWindowItemOnGUI += HierarchyOnGUI;
 
             if (settings.activeHierarchy)
+            {
                 Invoke();
+            }
             else
+            {
                 Dispose();
+            }
 
-            EditorApplication.update -= EditorAwake;
-            VersionCheck();
+            EditorApplication.update -= EditorAwake; VersionCheck();
         }
-        
+
         public static int CompareVersions(string version1, string version2)
         {
-            // Remove "v" prefix
-            version1 = version1.Replace("v", "");
-            version2 = version2.Replace("v", "");
-
-            // Split each version into parts separated by "."
-            string[] version1Parts = version1.Split('.');
-            string[] version2Parts = version2.Split('.');
-
-            // Throw an exception if the number of parts is different
-            if (version1Parts.Length != version2Parts.Length)
-            {
-                throw new ArgumentException("Versions have different number of parts");
-            }
-
-            // Compare each part of the versions
-            for (int i = 0; i < version1Parts.Length; i++)
-            {
-                int version1Part = int.Parse(version1Parts[i]);
-                int version2Part = int.Parse(version2Parts[i]);
-
-                if (version1Part > version2Part)
-                {
-                    return 1;
-                }
-                else if (version1Part < version2Part)
-                {
-                    return -1;
-                }
-            }
-
-            // All parts are equal
-            return 0;
+            Version.TryParse(version1.TrimStart('v', 'V'), out var left); Version.TryParse(version2.TrimStart('v', 'V'), out var right);
+            return Comparer<Version>.Default.Compare(left, right);
         }
-        
+
         async void VersionCheck()
         {
-            string url = "https://api.github.com/repos/hotkonti/hierarchy-2-for-vrc/releases";
-            HttpClient client = new HttpClient();
-            client.DefaultRequestHeaders.UserAgent.Add(new System.Net.Http.Headers.ProductInfoHeaderValue("Unity", "1.0"));
-            HttpResponseMessage response = await client.GetAsync(url);
-            string jsonString = await response.Content.ReadAsStringAsync();
-            JArray json = JArray.Parse(jsonString);
-            string tagName = (string)json[0]["tag_name"];
-            string htmlUrl = (string)json[0]["html_url"];
+            // GitHub answers 60 anonymous requests an hour and every script reload ends up here, so ask once per editor session.
+            const string sessionKey = "Hierarchy2.LatestRelease"; string tagName = SessionState.GetString(sessionKey, null);
 
-            if (CompareVersions(VERSION, tagName) < 0)
+            if (tagName == null)
+            {
+                SessionState.SetString(sessionKey, "");
+
+                try
+                {
+                    using (var client = new HttpClient())
+                    {
+                        client.DefaultRequestHeaders.UserAgent.Add(new System.Net.Http.Headers.ProductInfoHeaderValue("Unity", "1.0"));
+                        var json = JArray.Parse(await client.GetStringAsync("https://api.github.com/repos/MissingE/hierarchy-2-for-vrc/releases"));
+                        if (json.Count == 0)
+                        {
+                            return;
+                        }
+
+                        tagName = (string)json[0]["tag_name"]; SessionState.SetString(sessionKey, tagName);
+                        if (CompareVersions(VERSION, tagName) < 0)
+                        {
+                            Debug.Log("(Hierarchy 2 VRC) new version: " + (string)json[0]["html_url"]);
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                    return; // offline or rate limited
+                }
+            }
+
+            if (!string.IsNullOrEmpty(tagName) && CompareVersions(VERSION, tagName) < 0)
             {
                 newVersion = tagName;
-                Debug.Log("(Hierarchy 2 VRC) new version: " + htmlUrl);
             }
         }
 
@@ -327,6 +311,7 @@ namespace Hierarchy2
                     break;
             }
 
+            ComponentIconCaches.Clear();
             EditorApplication.RepaintHierarchyWindow();
         }
 
@@ -350,6 +335,9 @@ namespace Hierarchy2
             EditorApplication.update += OnEditorUpdate;
 
             Undo.undoRedoPerformed += OnHierarchyChanged;
+#if UNITY_2020_2_OR_NEWER
+            ObjectChangeEvents.changesPublished += OnObjectChanged;
+#endif
 
             selectionStyleAfterInvoke = false;
             EditorApplication.RepaintHierarchyWindow();
@@ -376,6 +364,9 @@ namespace Hierarchy2
             EditorApplication.update -= OnEditorUpdate;
 
             Undo.undoRedoPerformed -= OnHierarchyChanged;
+#if UNITY_2020_2_OR_NEWER
+            ObjectChangeEvents.changesPublished -= OnObjectChanged;
+#endif
 
             foreach (EditorWindow window in GetAllSceneHierarchyWindowsDelegate())
             {
@@ -471,23 +462,30 @@ namespace Hierarchy2
 
         void OnHierarchyChanged()
         {
-            var list = new List<Component>();
+            links.SetDirty(); ComponentIconCaches.Clear();
+            hierarchyChangedRequireUpdating = true;
+        }
 
-            for (var i = 0; i < SceneManager.sceneCount; ++i)
+#if UNITY_2020_2_OR_NEWER
+        // hierarchyChanged stays silent when a reference is edited in the inspector, which would leave link icons on the old object.
+        void OnObjectChanged(ref ObjectChangeEventStream stream)
+        {
+            for (int i = 0; i < stream.length; ++i)
             {
-                var rootGameObjects = SceneManager.GetSceneAt(sceneIndex).GetRootGameObjects();
-            
-                foreach (var rootGameObject in rootGameObjects)
+                if (stream.GetEventType(i) != ObjectChangeKind.ChangeGameObjectOrComponentProperties)
                 {
-                    list.AddRange(rootGameObject.GetComponentsInChildren(vrcPhysBoneType, true));
+                    continue;
+                }
+
+                stream.GetChangeGameObjectOrComponentPropertiesEvent(i, out var change);
+                if (links.IsStale(EditorUtility.InstanceIDToObject(change.instanceId) as Component))
+                {
+                    OnHierarchyChanged(); EditorApplication.RepaintHierarchyWindow();
+                    return;
                 }
             }
-
-            physBones = list.ToArray();
-            
-            hierarchyChangedRequireUpdating = true;
-            ComponentIconCaches.Clear();
         }
+#endif
 
         void OnPrefabUpdated(GameObject prefab)
         {
@@ -1044,487 +1042,134 @@ namespace Hierarchy2
             // widthUse.afterName += 2;
         }
 
+        bool IsDisplayed(Type type)
+        {
+            switch (settings.componentDisplayMode)
+            {
+                case HierarchySettings.ComponentDisplayMode.ScriptOnly: return type.IsSubclassOf(typeof(MonoBehaviour));
+                case HierarchySettings.ComponentDisplayMode.Specified: return dicComponents.ContainsKey(type.Name);
+                case HierarchySettings.ComponentDisplayMode.Ignore: return !dicComponents.ContainsKey(type.Name);
+                default: return true;
+            }
+        }
+
+        List<ComponentIconCache> CollectComponentIcons(GameObject gameObject)
+        {
+            var icons = new List<ComponentIconCache>(); bool active = gameObject.activeInHierarchy;
+
+            foreach (var component in gameObject.GetComponents<Component>())
+            {
+                if (component == null)
+                {
+                    continue; // missing script
+                }
+
+                if (IsDisplayed(component.GetType()))
+                {
+                    icons.Add(new ComponentIconCache { component = component, active = active, spaced = true });
+                }
+
+                foreach (Component collider in HierarchyLinks.CollidersOf(component))
+                {
+                    bool missing = collider == null;
+                    icons.Add(new ComponentIconCache { component = missing ? null : collider, icon = HierarchyLinks.PHYS_BONE + (missing ? " Collider Null" : " Collider"), active = missing ? active : collider.gameObject.activeInHierarchy, linked = true });
+                }
+            }
+
+            if (IsDisplayed(typeof(Material)) && gameObject.TryGetComponent<Renderer>(out var renderer))
+            {
+                foreach (var material in renderer.sharedMaterials)
+                {
+                    if (material != null)
+                    {
+                        icons.Add(new ComponentIconCache { component = material, active = active });
+                    }
+                }
+            }
+
+            if (settings.displayLinkedObjects)
+            {
+                linkBuffer.Clear(); links.Collect(gameObject.transform, linkBuffer);
+                foreach (var link in linkBuffer)
+                {
+                    if (IsDisplayed(link.source.GetType()))
+                    {
+                        icons.Add(new ComponentIconCache { component = link.source, icon = link.icon, active = link.source.gameObject.activeInHierarchy, linked = true });
+                    }
+                }
+            }
+
+            return icons;
+        }
+
         void DisplayComponents()
         {
-            var enabledProperty = typeof(MonoBehaviour).GetProperty("enabled");
-            
-            if (ComponentIconCaches.ContainsKey(rowItem.ID))
+            // Play mode can destroy a component without raising hierarchyChanged.
+            if (!ComponentIconCaches.TryGetValue(rowItem.ID, out var icons) || icons.Exists(icon => icon.IsDestroyed))
             {
-                var componentIconCach = ComponentIconCaches[rowItem.ID];
-                var separator = componentIconCach.separator;
-                
-                float widthUsedCached = componentIconCach.widthUsedCached;
-
-                if (settings.componentAlignment == HierarchySettings.ElementAlignment.AfterName)
-                {
-                    widthUse.afterName += 4;
-                }
-                else
-                {
-                    widthUse.right += 2;
-                }
-                
-                Rect originRect;
-                if (settings.componentAlignment == HierarchySettings.ElementAlignment.AfterName)
-                    originRect = RectFromLeft(rowItem.nameRect, settings.componentSize, ref widthUse.afterName);
-                else
-                    originRect = RectFromRight(rowItem.rect, settings.componentSize, ref widthUse.right);
-
-                Rect rect = Rect.zero;
-                foreach (var componentIconCache in componentIconCach.comonentIconCache)
-                {
-                    rect.position = componentIconCache.rect.position + originRect.position;
-                    rect.size = componentIconCache.rect.size + originRect.size;
-                    ComponentIcon(componentIconCache.component, componentIconCache.componentType, rect, componentIconCache.objectActiveInHierarchy, componentIconCache.iconType);
-                }
-                
-                if (separator && currentEvent.type == EventType.Repaint)
-                {
-                    if (settings.componentAlignment == HierarchySettings.ElementAlignment.AfterName)
-                        GUISeparator(RectFromLeft(rowItem.nameRect, 2, widthUsedCached), ThemeData.colorGrid);
-                    // else
-                    //     GUISeparator(RectFromRight(element.rect, 2, widthUsedCached), ThemeData.colorGrid);
-                }
+                ComponentIconCaches[rowItem.ID] = icons = CollectComponentIcons(rowItem.gameObject);
             }
-            else
+
+            bool afterName = settings.componentAlignment == HierarchySettings.ElementAlignment.AfterName; float separatorOffset = widthUse.afterName;
+            widthUse.afterName += afterName ? 4 : 0; widthUse.right += afterName ? 0 : 2;
+
+            foreach (var icon in icons)
             {
-                var componentIconCach = new ComponentCache
-                {
-                    comonentIconCache = new List<ComponentIconCache>()
-                };
+                ComponentIcon(icon, afterName ? RectFromLeft(rowItem.nameRect, settings.componentSize, ref widthUse.afterName) : RectFromRight(rowItem.rect, settings.componentSize, ref widthUse.right));
 
-                ComponentIconCaches[rowItem.ID] = componentIconCach;
+                float spacing = icon.spaced ? settings.componentSpacing : 0;
+                widthUse.afterName += afterName ? spacing : 0; widthUse.right += afterName ? 0 : spacing;
+            }
 
-                var collidersField = vrcPhysBoneType?.GetField("colliders");
-                
-                var components = rowItem.gameObject.GetComponents(typeof(Component)).ToList<UnityEngine.Object>();
-                var rendererComponent = rowItem.gameObject.GetComponent<Renderer>();
-                bool hasMaterial = rendererComponent != null && rendererComponent.sharedMaterial != null;
-
-                bool objectActiveInHierarchy = rowItem.gameObject.activeInHierarchy;
-
-                if (hasMaterial)
-                {
-                    for (int i = 0; i < rendererComponent.sharedMaterials.Length; ++i)
-                    {
-                        Material sharedMat = rendererComponent.sharedMaterials[i];
-                        components.Add(sharedMat);
-                    }
-                }
-
-                var length = components.Count;
-                var separator = false;
-                float widthUsedCached = 0;
-                if (settings.componentAlignment == HierarchySettings.ElementAlignment.AfterName)
-                {
-                    widthUsedCached = widthUse.afterName;
-                    widthUse.afterName += 4;
-                }
-                else
-                {
-                    widthUsedCached = widthUse.right;
-                    widthUse.right += 2;
-                }
-
-                Rect originRect = Rect.zero;
-                Rect rect;
-
-                for (int i = 0; i < length; ++i)
-                {
-                    var component = components[i];
-                    
-                    var property = component.GetType().GetProperty("enabled");
-                    var componentEnabled = property == null || (bool)property.GetValue(component);
-
-                    try
-                    {
-                        var comType = component.GetType();
-
-                        if (comType != null)
-                        {
-                            var isMono = comType.BaseType == typeof(MonoBehaviour);
-                            if (isMono)
-                            {
-                                //TODO: ???
-                                bool shouldIgnoreThisMono = false;
-                                if (shouldIgnoreThisMono) continue;
-                            }
-
-                            switch (settings.componentDisplayMode)
-                            {
-                                case HierarchySettings.ComponentDisplayMode.ScriptOnly:
-                                    if (!isMono)
-                                        continue;
-                                    break;
-
-                                case HierarchySettings.ComponentDisplayMode.Specified:
-                                    if (!dicComponents.ContainsKey(comType.Name))
-                                        continue;
-                                    break;
-
-                                case HierarchySettings.ComponentDisplayMode.Ignore:
-                                    if (dicComponents.ContainsKey(comType.Name))
-                                        continue;
-                                    break;
-                            }
-
-                            if (settings.componentAlignment == HierarchySettings.ElementAlignment.AfterName)
-                                rect = RectFromLeft(rowItem.nameRect, settings.componentSize, ref widthUse.afterName);
-                            else
-                                rect = RectFromRight(rowItem.rect, settings.componentSize, ref widthUse.right);
-
-                            if (originRect == Rect.zero)
-                            {
-                                originRect = new Rect(rect);
-                            }
-                            
-                            if (hasMaterial && i == length - rendererComponent.sharedMaterials.Length &&
-                                settings.componentDisplayMode != HierarchySettings.ComponentDisplayMode.ScriptOnly)
-                            {
-                                for (int m = 0; m < rendererComponent.sharedMaterials.Length; ++m)
-                                {
-                                    var sharedMaterial = rendererComponent.sharedMaterials[m];
-
-                                    if (sharedMaterial == null) continue;
-
-                                    componentIconCach.comonentIconCache.Add(
-                                        new ComponentIconCache(sharedMaterial, comType, new Rect(rect.position - originRect.position, rect.size - originRect.size), objectActiveInHierarchy, ComponentIconType.MATERIAL));
-                                    ComponentIcon(sharedMaterial, comType, rect, objectActiveInHierarchy, ComponentIconType.MATERIAL);
-
-                                    if (settings.componentAlignment == HierarchySettings.ElementAlignment.AfterName)
-                                        rect = RectFromLeft(rowItem.nameRect, settings.componentSize,
-                                            ref widthUse.afterName);
-                                    else
-                                        rect = RectFromRight(rowItem.rect, settings.componentSize, ref widthUse.right);
-                                }
-
-                                separator = true;
-                                break;
-                            }
-
-                            componentIconCach.comonentIconCache.Add(
-                                new ComponentIconCache(component, comType, new Rect(rect.position - originRect.position, rect.size - originRect.size), objectActiveInHierarchy));
-                            ComponentIcon(component, comType, rect, objectActiveInHierarchy);
-                            
-                            if (settings.componentAlignment == HierarchySettings.ElementAlignment.AfterName)
-                                widthUse.afterName += settings.componentSpacing;
-                            else
-                                widthUse.right += settings.componentSpacing;
-
-                            separator = true;
-                        }
-                    }
-                    catch (System.Exception)
-                    {
-                        continue;
-                    }
-
-                    // if (rowItem.gameObject.name == "KaKontiV5 (5) x1")
-                    // {
-                    //     Animator test = component as Animator;
-                    //     if (test)
-                    //     {
-                    //         Debug.Log(test.GetBoneTransform(HumanBodyBones.Hips).GetHierarchyPath());
-                    //     }
-                    // }
-                    
-                    if (vrcPhysBoneType != null && component.GetType() == vrcPhysBoneType)
-                    {
-                        var objectActive = ((Component)component).gameObject.activeInHierarchy;
-                        var colliders = collidersField.GetValue(component) as ICollection;
-                        foreach (var collider in colliders)
-                        {
-                            var colliderComponent = ((Component)collider);
-                            if (settings.componentAlignment == HierarchySettings.ElementAlignment.AfterName)
-                                rect = RectFromLeft(rowItem.nameRect, settings.componentSize,
-                                    ref widthUse.afterName);
-                            else
-                                rect = RectFromRight(rowItem.rect, settings.componentSize, ref widthUse.right);
-
-                            if (collider == null)
-                            {
-                                componentIconCach.comonentIconCache.Add(
-                                    new ComponentIconCache(colliderComponent, null, new Rect(rect.position - originRect.position, rect.size - originRect.size), objectActive, ComponentIconType.BONE_COLLIDER_NULL));
-                                ComponentIcon(colliderComponent, null, rect, objectActive, ComponentIconType.BONE_COLLIDER_NULL);
-                                continue;
-                            }
-                            
-                            componentIconCach.comonentIconCache.Add(
-                                new ComponentIconCache(colliderComponent, collider.GetType(), new Rect(rect.position - originRect.position, rect.size - originRect.size), colliderComponent.gameObject.activeInHierarchy, ComponentIconType.BONE_COLLIDER));
-                            ComponentIcon(colliderComponent, collider.GetType(), rect, colliderComponent.gameObject.activeInHierarchy, ComponentIconType.BONE_COLLIDER);
-                        }
-                    }
-                }
-                
-                if (vrcPhysBoneType != null && physBones != null)
-                {
-                    var thisTransform = rowItem.gameObject.transform;
-                    var rootTransformField = vrcPhysBoneType.GetField("rootTransform");
-                    var physBonesRootTransforms = new List<Transform>(physBones.Length);
-
-                    foreach (var physBone in physBones)
-                    {
-                        var rootTransform = rootTransformField.GetValue(physBone) as Transform;
-                        if (rootTransform == null) rootTransform = physBone.transform;
-                        physBonesRootTransforms.Add(rootTransform);
-                    }
-
-                    var thisRootTransformIndex = physBonesRootTransforms.IndexOf(thisTransform);
-                    if (thisRootTransformIndex != -1)
-                    {
-                        var physBone = physBones[thisRootTransformIndex];
-                        
-                        var componentObjectActiveInHierarchy = physBone.gameObject.activeInHierarchy;
-                        var componentEnabled = (bool)enabledProperty.GetValue(physBone);
-
-                        if (settings.componentAlignment == HierarchySettings.ElementAlignment.AfterName)
-                            rect = RectFromLeft(rowItem.nameRect, settings.componentSize,
-                                ref widthUse.afterName);
-                        else
-                            rect = RectFromRight(rowItem.rect, settings.componentSize, ref widthUse.right);
-
-                        if (originRect == Rect.zero)
-                        {
-                            originRect = new Rect(rect);
-                        }
-                        
-                        componentIconCach.comonentIconCache.Add(
-                            new ComponentIconCache(physBone, vrcPhysBoneType, new Rect(rect.position - originRect.position, rect.size - originRect.size), componentObjectActiveInHierarchy, ComponentIconType.ROOT_BONE));
-                        ComponentIcon(physBone, vrcPhysBoneType, rect, componentObjectActiveInHierarchy, ComponentIconType.ROOT_BONE);
-                    }
-                    
-                    var ignoreTransformsField = vrcPhysBoneType.GetField("ignoreTransforms");
-                    var multiChildTypeField = vrcPhysBoneType.GetField("multiChildType");
-
-                    var rootTransformIndexes = new List<int>();
-                    for (var targetTransform = thisTransform; targetTransform.parent != null; targetTransform = targetTransform.parent)
-                    {
-                        var index = physBonesRootTransforms.IndexOf(targetTransform);
-                        if (index != -1)
-                        {
-                            rootTransformIndexes.Add(index);
-                        }
-                    }
-
-                    var isIgnores = new List<bool>(rootTransformIndexes.Count);
-                    for (int i = 0; i < rootTransformIndexes.Count; i++)
-                    {
-                        var rootTransformIndex = rootTransformIndexes[i];
-                        var rootTransform = physBonesRootTransforms[rootTransformIndex];
-                        var ignoreTransforms = ignoreTransformsField.GetValue(physBones[rootTransformIndex]) as List<Transform>;
-
-                        var isIgnore = false;
-                        for (var targetTransform = thisTransform;
-                            targetTransform.parent != null;
-                            targetTransform = targetTransform.parent)
-                        {
-                            if (targetTransform == rootTransform)
-                            {
-                                break;
-                            }
-                            
-                            if (ignoreTransforms.IndexOf(targetTransform) != -1)
-                            {
-                                isIgnore = true;
-                                break;
-                            }
-                        }
-                        isIgnores.Add(isIgnore);
-                    }
-                    
-                    for (int i = 0; i < rootTransformIndexes.Count; i++)
-                    {
-                        if (isIgnores[i])
-                        {
-                            continue;
-                        }
-                        
-                        var rootTransformIndex = rootTransformIndexes[i];
-                        var physBone = physBones[rootTransformIndex];
-                        var rootTransform = physBonesRootTransforms[rootTransformIndex];
-                        
-                        bool componentObjectActiveInHierarchy = physBone.gameObject.activeInHierarchy;
-                        
-                        var multiChildType = multiChildTypeField.GetValue(physBone).ToString();
-
-                        
-                        if (settings.componentAlignment == HierarchySettings.ElementAlignment.AfterName)
-                            rect = RectFromLeft(rowItem.nameRect, settings.componentSize, ref widthUse.afterName);
-                        else
-                            rect = RectFromRight(rowItem.rect, settings.componentSize, ref widthUse.right);
-                        
-                        if (originRect == Rect.zero)
-                        {
-                            originRect = new Rect(rect);
-                        }
-                        
-                        switch (multiChildType)
-                        {
-                            case "Ignore":
-                                if (thisTransform != rootTransform)
-                                {
-                                    componentIconCach.comonentIconCache.Add(
-                                        new ComponentIconCache(physBone, vrcPhysBoneType, new Rect(rect.position - originRect.position, rect.size - originRect.size), componentObjectActiveInHierarchy, ComponentIconType.PARTIAL_BONE));
-                                    ComponentIcon(physBone, vrcPhysBoneType, rect, componentObjectActiveInHierarchy, ComponentIconType.PARTIAL_BONE);
-                                }
-                                break;
-                            case "First":
-                            {
-                                componentIconCach.comonentIconCache.Add(
-                                    new ComponentIconCache(physBone, vrcPhysBoneType, new Rect(rect.position - originRect.position, rect.size - originRect.size), componentObjectActiveInHierarchy, ComponentIconType.PARTIAL_BONE));
-                                ComponentIcon(physBone, vrcPhysBoneType, rect, componentObjectActiveInHierarchy, ComponentIconType.PARTIAL_BONE);
-                                break;
-                            }
-                            case "Average":
-                            {
-                                if (thisTransform == rootTransform)
-                                {
-                                    componentIconCach.comonentIconCache.Add(
-                                        new ComponentIconCache(physBone, vrcPhysBoneType, new Rect(rect.position - originRect.position, rect.size - originRect.size), componentObjectActiveInHierarchy, ComponentIconType.PARTIAL_BONE));
-                                    ComponentIcon(physBone, vrcPhysBoneType, rect, componentObjectActiveInHierarchy, ComponentIconType.PARTIAL_BONE);
-                                    break;
-                                }
-
-                                var ignoreTransforms = ignoreTransformsField.GetValue(physBones[rootTransformIndex]) as List<Transform>;
-                                
-                                var parentTransform = thisTransform.parent;
-                                
-                                int ignoreCount = 0;
-                                for (int j = 0; j < parentTransform.childCount; j++)
-                                {
-                                    if (ignoreTransforms.IndexOf(parentTransform.GetChild(j)) != -1)
-                                    {
-                                        ++ignoreCount;
-                                    }
-                                }
-                                
-                                if (thisTransform.parent.childCount - ignoreCount == 1)
-                                {
-                                    componentIconCach.comonentIconCache.Add(
-                                        new ComponentIconCache(physBone, vrcPhysBoneType, new Rect(rect.position - originRect.position, rect.size - originRect.size), componentObjectActiveInHierarchy, ComponentIconType.PARTIAL_BONE));
-                                    ComponentIcon(physBone, vrcPhysBoneType, rect, componentObjectActiveInHierarchy, ComponentIconType.PARTIAL_BONE);
-                                }
-                                else
-                                {
-                                    componentIconCach.comonentIconCache.Add(
-                                        new ComponentIconCache(physBone, vrcPhysBoneType, new Rect(rect.position - originRect.position, rect.size - originRect.size), componentObjectActiveInHierarchy, ComponentIconType.PARTIAL_AVERAGE_BONE));
-                                    ComponentIcon(physBone, vrcPhysBoneType, rect, componentObjectActiveInHierarchy, ComponentIconType.PARTIAL_AVERAGE_BONE);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                componentIconCach.separator = separator;
-                componentIconCach.widthUsedCached = widthUsedCached;
-
-                if (separator && currentEvent.type == EventType.Repaint)
-                {
-                    if (settings.componentAlignment == HierarchySettings.ElementAlignment.AfterName)
-                        GUISeparator(RectFromLeft(rowItem.nameRect, 2, widthUsedCached), ThemeData.colorGrid);
-                    // else
-                    //     GUISeparator(RectFromRight(element.rect, 2, widthUsedCached), ThemeData.colorGrid);
-                }
+            if (afterName && icons.Count > 0 && currentEvent.type == EventType.Repaint)
+            {
+                GUISeparator(RectFromLeft(rowItem.nameRect, 2, separatorOffset), ThemeData.colorGrid);
             }
         }
 
-        
-        enum ComponentIconType
+        /// <summary>The icon shipped with this package, or the one Unity shows for the object.</summary>
+        internal static Texture IconOf(UnityEngine.Object target, string icon = null)
         {
-            NONE,
-            MATERIAL,
-            ROOT_BONE,
-            PARTIAL_BONE,
-            PARTIAL_AVERAGE_BONE,
-            BONE_COLLIDER,
-            BONE_COLLIDER_NULL,
+            Texture image = instance?.resources == null ? null : instance.resources.TryGetIcon(icon ?? HierarchyLinks.IconName(target));
+            return image != null || target == null ? image : EditorGUIUtility.ObjectContent(target, target.GetType()).image;
         }
-        
-        void ComponentIcon(UnityEngine.Object component, Type componentType, Rect rect, bool objectActiveInHierarchy, ComponentIconType iconType = ComponentIconType.NONE)
+
+        void ComponentIcon(ComponentIconCache item, Rect rect)
         {
-            int comHash = -1;
-            if (component)
-            {
-                comHash = component.GetHashCode();
-            }
+            var component = item.component; int comHash = component ? component.GetHashCode() : -1;
 
             if (currentEvent.type == EventType.Repaint)
             {
-                Texture icon;
-
-                switch (iconType)
-                {
-                    case ComponentIconType.ROOT_BONE:
-                        icon = resources.TryGetIcon("VRC.SDK3.Dynamics.PhysBone.Components.VRCPhysBone Root");
-                        break;
-                    case ComponentIconType.PARTIAL_BONE:
-                        icon = resources.TryGetIcon("VRC.SDK3.Dynamics.PhysBone.Components.VRCPhysBone Partial");
-                        break;
-                    case ComponentIconType.PARTIAL_AVERAGE_BONE:
-                        icon = resources.TryGetIcon("VRC.SDK3.Dynamics.PhysBone.Components.VRCPhysBone PartialAverage");
-                        break;
-                    case ComponentIconType.BONE_COLLIDER:
-                        icon = resources.TryGetIcon("VRC.SDK3.Dynamics.PhysBone.Components.VRCPhysBone Collider");
-                        break;
-                    case ComponentIconType.BONE_COLLIDER_NULL:
-                        icon = resources.TryGetIcon("VRC.SDK3.Dynamics.PhysBone.Components.VRCPhysBone Collider Null");
-                        break;
-                    default:
-                        icon = resources.TryGetIcon(component.GetType().ToString());
-                        break;
-                }
-                
-                // if (component.GetType().ToString() == "VRC.SDK3.Dynamics.PhysBone.Components.VRCPhysBone")
-                // {
-                //     var rootTransform = component.GetType().GetField("rootTransform").GetValue(component);
-                //     
-                //     if (rootTransform == null || (Transform)rootTransform == (component as Component)?.transform) {
-                //         icon = resources.TryGetIcon("VRC.SDK3.Dynamics.PhysBone.Components.VRCPhysBoneRoot");
-                //     } else {
-                //         icon = resources.TryGetIcon("VRC.SDK3.Dynamics.PhysBone.Components.VRCPhysBonePartial");
-                //     }
-                // }
-                // else
-                // {
-                //     
-                // }
-                Texture image = icon ? icon : EditorGUIUtility.ObjectContent(component, componentType).image;
-
                 if (selectedComponents.ContainsKey(comHash))
                 {
-                    Color guiColor = GUI.color;
-                    GUI.color = ThemeData.comSelBGColor;
-                    GUI.DrawTexture(rect, Resources.PixelWhite, ScaleMode.StretchToFill);
-                    GUI.color = guiColor;
+                    Color guiColor = GUI.color; GUI.color = ThemeData.comSelBGColor;
+                    GUI.DrawTexture(rect, Resources.PixelWhite, ScaleMode.StretchToFill); GUI.color = guiColor;
                 }
 
-                string tooltip = 
-                    iconType == ComponentIconType.MATERIAL ? 
-                    component.name :
-                    component == null ?
-                    "null" :
-                    componentType.Name;
-                tooltipContent.tooltip = tooltip;
+                string typeName = component ? component.GetType().Name : "null";
+                tooltipContent.tooltip = component is Material ? component.name : component && item.linked ? typeName + " (" + component.name + ")" : typeName;
                 GUI.Box(rect, tooltipContent, GUIStyle.none);
 
-                if (objectActiveInHierarchy)
+                Texture image = IconOf(component, item.icon);
+                if (image != null && item.active)
                 {
                     GUI.DrawTexture(rect, image, ScaleMode.ScaleToFit);
                 }
-                else
+                else if (image != null)
                 {
                     GUI.DrawTexture(rect, image, ScaleMode.ScaleToFit, true, 0, new Color(1, 1, 1, 0.5f), Vector4.zero, Vector4.zero);
                 }
-                
-                var componentEnabled = component?.GetType().GetProperty("enabled")
-                    ?.GetValue(component) as bool?;
 
-                if (!(componentEnabled == null || componentEnabled == true)) {
+                if (!HierarchyLinks.IsEnabled(component))
+                {
                     GUI.DrawTexture(rect, resources.GetIcon("InactiveObject"), ScaleMode.ScaleToFit);
                 }
             }
 
+            if (!component)
+            {
+                return;
+            }
 
             if (rect.Contains(currentEvent.mousePosition))
             {

@@ -8,6 +8,8 @@ using UnityEditor.UIElements;
 using UnityEngine.Serialization;
 using System.IO;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Hierarchy2.VRChat.Editor")]
+
 namespace Hierarchy2
 {
     [Serializable]
@@ -94,8 +96,27 @@ namespace Hierarchy2
 
         private static HierarchySettings instance;
 
-        public ThemeData personalTheme;
-        public ThemeData professionalTheme;
+        // The defaults below are the values of Settings.asset, so the hierarchy looks the same while that asset is missing.
+        public ThemeData personalTheme = new ThemeData
+        {
+            colorRowEven = new Color(0.7608f, 0.7608f, 0.7608f, 1), colorRowOdd = new Color(0.783f, 0.783f, 0.783f, 1),
+            colorGrid = new Color(0, 0, 0, 0.1608f), colorTreeView = new Color(0.4784f, 0.4784f, 0.4784f, 1),
+            colorLockIcon = new Color(0.3176f, 0.3176f, 0.3176f, 1), tagColor = new Color(0, 0, 0, 1),
+            layerColor = new Color(0, 0, 0, 1), comSelBGColor = new Color(0.9198f, 0.9645f, 1, 1),
+            selectionColor = new Color(0, 0.549f, 1, 0.502f), colorHeaderTitle = new Color(0.0784f, 0.0784f, 0.0784f, 1),
+            colorHeaderBackground = new Color(0.9098f, 0.9098f, 0.9098f, 1)
+        };
+
+        public ThemeData professionalTheme = new ThemeData
+        {
+            colorRowEven = new Color(0.2118f, 0.2118f, 0.2118f, 1), colorRowOdd = new Color(0.2196f, 0.2196f, 0.2196f, 1),
+            colorGrid = new Color(0.1608f, 0.1608f, 0.1608f, 1), colorTreeView = new Color(0.4196f, 0.4196f, 0.4196f, 1),
+            colorLockIcon = new Color(0.698f, 0.698f, 0.698f, 1), tagColor = new Color(0.7059f, 0.7059f, 0.7059f, 1),
+            layerColor = new Color(0.7059f, 0.7059f, 0.7059f, 1), comSelBGColor = new Color(1, 0.1608f, 0.1608f, 0.5529f),
+            selectionColor = new Color(0.1725f, 0.3647f, 0.5294f, 1), colorHeaderTitle = new Color(0.8235f, 0.8235f, 0.8235f, 1),
+            colorHeaderBackground = new Color(0.502f, 0.502f, 0.502f, 1)
+        };
+
         public ThemeData playmodeTheme;
         private bool useThemePlaymode = false;
 
@@ -126,11 +147,11 @@ namespace Hierarchy2
         public bool displayCustomObjectIcon = true;
         public bool displayTreeView = true;
         public bool displayRowBackground = true;
-        public bool displayGrid = false;
+        public bool displayGrid = true;
         [HideInInspector] public bool displayStaticButton = true;
         public int offSetIconAfterName = 8;
         public bool displayComponents = true;
-        public ElementAlignment componentAlignment = ElementAlignment.AfterName;
+        public ElementAlignment componentAlignment = ElementAlignment.Right;
 
         public enum ComponentDisplayMode
         {
@@ -144,7 +165,7 @@ namespace Hierarchy2
         public string[] components = new string[] { "Transform", "RectTransform" };
         [HideInInspector] public int componentLimited = 0;
         [Range(12, 16)] public int componentSize = 16;
-        public int componentSpacing = 0;
+        public int componentSpacing = 2;
         public bool displayTag = true;
         public ElementAlignment tagAlignment = ElementAlignment.AfterName;
         public bool displayLayer = true;
@@ -152,14 +173,16 @@ namespace Hierarchy2
         [HideInInspector] public bool applyStaticTargetAndChild = true;
         public bool applyTagTargetAndChild = false;
         public bool applyLayerTargetAndChild = true;
+        public bool displayLinkedObjects = true;
+        public bool useParameterInspector = true;
         public string separatorStartWith = "--->";
         public string separatorDefaultTag = "Untagged";
-        public bool useInstantBackground = false;
+        public bool useInstantBackground = true;
 
         public List<InstantBackgroundColor> instantBackgroundColors = new List<InstantBackgroundColor>();
 
         public bool onlyDisplayWhileMouseEnter = false;
-        public ContentDisplay contentDisplay = ContentDisplay.Component | ContentDisplay.Tag | ContentDisplay.Layer;
+        public ContentDisplay contentDisplay = ContentDisplay.Component;
 
 
         public delegate void OnSettingsChangedCallback(string param);
@@ -192,7 +215,7 @@ namespace Hierarchy2
 
                 activateHandler = (searchContext, rootElement) =>
                 {
-                    var settings = GetAssets();
+                    var settings = CreateAssets();
 
                     float TITLE_MARGIN_TOP = 14;
                     float TITLE_MARGIN_BOTTOM = 8;
@@ -495,6 +518,37 @@ namespace Hierarchy2
                     layerAlignment.StyleMarginLeft(CONTENT_MARGIN_LEFT);
                     verticalLayout.Add(layerAlignment);
 
+                    var vrchat = new Label("VRChat");
+                    vrchat.StyleFont(FontStyle.Bold);
+                    vrchat.StyleMargin(0, 0, TITLE_MARGIN_TOP, TITLE_MARGIN_BOTTOM);
+                    verticalLayout.Add(vrchat);
+
+                    var displayLinkedObjects = new Toggle("Display Linked Objects");
+                    displayLinkedObjects.tooltip = "Mark the objects that a PhysBone, VRC Raycast, VRC Constraint or VRC Head Chop acts on from another object.";
+                    displayLinkedObjects.value = settings.displayLinkedObjects;
+                    displayLinkedObjects.RegisterValueChangedCallback((evt) =>
+                    {
+                        Undo.RecordObject(settings, "Change Settings");
+
+                        settings.displayLinkedObjects = evt.newValue;
+                        settings.OnSettingsChanged(nameof(settings.displayLinkedObjects));
+                    });
+                    displayLinkedObjects.StyleMarginLeft(CONTENT_MARGIN_LEFT);
+                    verticalLayout.Add(displayLinkedObjects);
+
+                    var useParameterInspector = new Toggle("Parameter Inspector");
+                    useParameterInspector.tooltip = "Replace the inspector of VRC Expression Parameters with the one from this package.";
+                    useParameterInspector.value = settings.useParameterInspector;
+                    useParameterInspector.RegisterValueChangedCallback((evt) =>
+                    {
+                        Undo.RecordObject(settings, "Change Settings");
+
+                        settings.useParameterInspector = evt.newValue;
+                        settings.OnSettingsChanged(nameof(settings.useParameterInspector));
+                    });
+                    useParameterInspector.StyleMarginLeft(CONTENT_MARGIN_LEFT);
+                    verticalLayout.Add(useParameterInspector);
+
                     var advanced = new Label("Advanced");
                     advanced.StyleFont(FontStyle.Bold);
                     advanced.StyleMargin(0, 0, TITLE_MARGIN_TOP, TITLE_MARGIN_BOTTOM);
@@ -778,36 +832,41 @@ namespace Hierarchy2
 
         internal static HierarchySettings GetAssets()
         {
-            if (instance != null)
-                return instance;
-
-            var guids = AssetDatabase.FindAssets(string.Format("t:{0}", typeof(HierarchySettings).Name));
-
-            for (int i = 0; i < guids.Length; i++)
+            if (instance != null && EditorUtility.IsPersistent(instance))
             {
-                instance = AssetDatabase.LoadAssetAtPath<HierarchySettings>(AssetDatabase.GUIDToAssetPath(guids[i]));
-                if (instance != null)
-                    return instance;
+                return instance;
             }
 
-            return instance = CreateAssets();
+            foreach (var guid in AssetDatabase.FindAssets(string.Format("t:{0}", typeof(HierarchySettings).Name)))
+            {
+                var found = AssetDatabase.LoadAssetAtPath<HierarchySettings>(AssetDatabase.GUIDToAssetPath(guid));
+                if (found != null)
+                {
+                    return instance = found;
+                }
+            }
+
+            // This also runs in the background right after a reload. A save dialog here would come back on every cancel and lock the editor,
+            // so work with defaults in memory. The asset is written once the settings page is opened.
+            if (instance == null)
+            {
+                instance = CreateInstance<HierarchySettings>(); instance.hideFlags = HideFlags.DontSave;
+            }
+
+            return instance;
         }
 
         internal static HierarchySettings CreateAssets()
         {
-            string path = EditorUtility.SaveFilePanelInProject("Save as...", "Hierarchy 2 Settings", "asset", "");
-            if (path.Length > 0)
+            var settings = GetAssets();
+            if (EditorUtility.IsPersistent(settings))
             {
-                HierarchySettings settings = ScriptableObject.CreateInstance<HierarchySettings>();
-                AssetDatabase.CreateAsset(settings, path);
-                AssetDatabase.SaveAssets();
-                AssetDatabase.Refresh();
-                EditorUtility.FocusProjectWindow();
-                Selection.activeObject = settings;
                 return settings;
             }
 
-            return null;
+            string folder = Path.GetDirectoryName(AssetDatabase.GetAssetPath(MonoScript.FromScriptableObject(settings)));
+            settings.hideFlags = HideFlags.None; AssetDatabase.CreateAsset(settings, AssetDatabase.GenerateUniqueAssetPath(folder + "/Settings.asset")); AssetDatabase.SaveAssets();
+            return settings;
         }
 
         internal bool ImportFromJson()

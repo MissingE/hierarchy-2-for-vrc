@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Linq;
 using UnityEngine;
 using UnityEditor;
 
@@ -11,16 +10,33 @@ namespace Hierarchy2
         Dictionary<string, Texture2D> dicIcons = new Dictionary<string, Texture2D>();
         public List<Texture2D> listIcons = new List<Texture2D>();
 
+        double nextRetry = double.MaxValue;
+
         public void GenerateKeyForAssets()
         {
-            dicIcons.Clear();
-            dicIcons = listIcons.ToDictionary(texture2D => texture2D.name);
+            dicIcons.Clear(); nextRetry = double.MaxValue;
+
+            foreach (var icon in listIcons)
+            {
+                if (icon != null)
+                {
+                    dicIcons[icon.name] = icon;
+                }
+                else
+                {
+                    nextRetry = EditorApplication.timeSinceStartup + 2; // still importing, pick it up later
+                }
+            }
         }
 
         public Texture2D TryGetIcon(string key)
         {
-            Texture2D texture2D = null;
-            dicIcons.TryGetValue(key, out texture2D);
+            if (EditorApplication.timeSinceStartup > nextRetry)
+            {
+                GenerateKeyForAssets();
+            }
+
+            dicIcons.TryGetValue(key, out var texture2D);
             return texture2D;
         }
         

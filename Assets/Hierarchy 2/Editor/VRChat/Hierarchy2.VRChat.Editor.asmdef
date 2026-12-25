@@ -1,0 +1,26 @@
+{
+    "name": "Hierarchy2.VRChat.Editor",
+    "rootNamespace": "",
+    "references": [
+        "Hierarchy2.Editor"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [
+        "HIERARCHY2_VRC_AVATARS"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.vrchat.avatars",
+            "expression": "3.5.0",
+            "define": "HIERARCHY2_VRC_AVATARS"
+        }
+    ],
+    "noEngineReferences": false
+}
